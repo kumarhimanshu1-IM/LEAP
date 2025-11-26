@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Msite KPI Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    /* small mobile-first tweaks */
+    body { -webkit-font-smoothing:antialiased; -moz-osx-font-smoothing:grayscale; }
+  </style>
+</head>
+<body class="bg-gray-100 min-h-screen p-4">
+  <header class="mb-3">
+    <h1 class="text-xl font-bold">📊 KPI Dashboard (Msite)</h1>
+    <p class="text-sm text-gray-600">Generation • Approval • Qty Fill Rate • Spec Fill Rate</p>
+  </header>
+
+  <section class="bg-white p-3 rounded shadow mb-4">
+    <label class="block text-xs font-medium mb-1">Sheet tab name (exact):</label>
+    <input id="sheetName" class="border p-2 rounded w-full mb-2" placeholder="Sheet1" value="Sheet1"/>
+
+    <label class="block text-xs font-medium mb-1">Select date:</label>
+    <input id="selectedDate" type="date" class="border p-2 rounded w-full mb-2"/>
+
+    <div class="grid grid-cols-2 gap-2 mb-2">
+      <div>
+        <label class="block text-xs font-medium mb-1">Compare X days previous</label>
+        <input id="compareDays" type="number" min="1" value="7" class="border p-2 rounded w-full"/>
+      </div>
+      <div>
+        <label class="block text-xs font-medium mb-1">Same-day avg over X days</label>
+        <input id="sameDayAvgDays" type="number" min="1" value="14" class="border p-2 rounded w-full"/>
+      </div>
+    </div>
+
+    <button id="applyBtn" class="w-full bg-blue-600 text-white p-2 rounded">Apply Filters</button>
+    <p id="status" class="text-xs text-gray-500 mt-2"></p>
+  </section>
+
+  <main id="dashboard" class="grid grid-cols-2 gap-3"></main>
+
+  <template id="cardTpl">
+    <div class="bg-white p-3 rounded shadow">
+      <h3 class="font-semibold text-sm"></h3>
+      <p class="text-2xl font-bold mt-2"></p>
+      <div class="text-xs text-gray-600 mt-2 space-y-1"></div>
+    </div>
+  </template>
+
+<script>
+/*
+ Single-file Msite dashboard
+ - Expects Google Sheet published to web (gviz JSON)
+ - Edit SHEET_ID below
+*/
+
+const SHEET_ID = "1X5slLR1s1U0Pli3vC9RvmZks5xcrfwoT3BDZ1QFbK5E"; // your sheet id
+const statusEl = document.getElementById('status');
+const dashboard = document.getElementById('dashboard');
+const applyBtn = document.getElementById('applyBtn');
+
+let rawData = []; // array of {date ISO, generation, approval, qtyFillRate, specFillRate}
+
+// helper: robust date parsing -> returns ISO yyyy-mm-dd or null
+function parseDateValue(v){
+  if(!v) return null;
+  // if already yyyy-mm-dd
+  if(/^\d{4}-\d{2}-\d{2}/.test(v)) return v.slice(0,10);
+  // try Date parse
+  const d = new Date(v);
+  if(!isNaN(d)) {
+    const iso = d.toISOString();
+    return iso.slice(0,10);
+  }
+  return null;
+}
+
+// build gviz URL for tab
+function gvizUrl(sheetName){
+  return `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:json&sheet=${Daily}`;
+}
+
+// parse gviz response text -> JSON
+function parseGviz(text){
+  // gviz returns:  /**/google.visualization.Query.setResponse({...});
+  const start = text.indexOf('(');
+  const end = text.lastIndexOf(')');
+  const json = text.substring(start+1, end);
+  return JSON.parse(json);
+}
+
+// map gviz table to structured rows; tries to detect columns by header row
+function rowsFromGviz(json){
+  const cols = json.table.cols.map(c => (c && c.label) ? c.label.trim() : '');
+  const rows = json.table.rows.map(r => r.c ? r.c.map(cell => cell ? cell.v : null) : []);
+  // find likely column indexes
+  const findCol = candidates => {
+    for(const c of candidates){
+      const idx = cols.findIndex(h => h.toLowerCase().includes(c.toLowerCase()));
+      if(idx>=0) return idx;
+    }
+    return -1;
+  };
+  const dateIdx = findCol(['date','day','datetime','dt']);
+  const generationIdx = findCol(['generation','gen','created','created count']);
+  const approvalIdx = findCol(['approval','approved','approvals']);
+  const qtyIdx = findCol(['qty','quantity','qty fill','qty fill rate','quantity fill']);
+  const specIdx = findCol(['spec','spec fill','spec fill rate','specfill']);
+
+  return rows.map(r => {
+    const rawDate = dateIdx>=0 ? r[dateIdx] : r[0];
+    const date = parseDateValue(rawDate);
+    const gen = generationIdx>=0 ? Number(r[generationIdx]||0) : Number(r[1]||0);
+    const appr = approvalIdx>=0 ? Number(r[approvalIdx]||0) : Number(r[2]||0);
+    const qty = qtyIdx>=0 ? Number(r[qtyIdx]||0) : Number(r[3]||0);
+    const spec = specIdx>=0 ? Number(r[specIdx]||0) : Number(r[4]||0);
+    return { date, generation: gen||0, approval: appr||0, qtyFillRate: qty||0, specFillRate: spec||0 };
+  }).filter(x => x.date); // drop rows without date
+}
+
+// average safety
+function avg(arr){
+  if(!arr || arr.length===0) return 0;
+  return arr.reduce((a,b)=>a+b,0)/arr.length;
+}
+
+// load sheet (given tab name)
+async function loadSheet(tabName){
+  statusEl.textContent = 'Loading sheet...';
+  dashboard.innerHTML = '';
+  rawData = [];
+  try{
+    const res = await fetch(gvizUrl(tabName));
+    const txt = await res.text();
+    const json = parseGviz(txt);
+    const rows = rowsFromGviz(json);
+    // sort ascending by date
+    rows.sort((a,b)=> a.date.localeCompare(b.date));
+    rawData = rows;
+    statusEl.textContent = `Loaded ${rawData.length} rows (last: ${rawData.length?rawData[rawData.length-1].date:'N/A'})`;
+  } catch(e){
+    console.error(e);
+    statusEl.textContent = 'Failed to load sheet — make sure the sheet is Published to web and the tab name is correct.';
+  }
+}
+
+// safe find row by exact date ISO
+function findByDate(dateISO){
+  return rawData.find(r => r.date === dateISO);
+}
+
+// find data N days previous by date arithmetic
+function dateOffset(dateISO, offsetDays){
+  const d = new Date(dateISO + 'T00:00:00Z'); // use UTC day arithmetic
+  d.setUTCDate(d.getUTCDate() - offsetDays);
+  return d.toISOString().slice(0,10);
+}
+
+// same-day average: find last N days where weekday matches (including earlier dates)
+function sameWeekdayAverage(dateISO, count){
+  const base = new Date(dateISO + 'T00:00:00Z');
+  const targetWeekday = base.getUTCDay();
+  // iterate backward and collect up to count rows that share same weekday and exist in rawData
+  let found = [];
+  // create map for quick lookup
+  const map = new Map(rawData.map(r=>[r.date,r]));
+  let cursor = new Date(base);
+  // iterate up to e.g. 365 days back to find matches (stops when found==count)
+  for(let i=1; i<=365 && found.length < count; ++i){
+    cursor.setUTCDate(cursor.getUTCDate() - 1);
+    if(cursor.getUTCDay() !== targetWeekday) continue;
+    const iso = cursor.toISOString().slice(0,10);
+    const row = map.get(iso);
+    if(row) found.push(row);
+  }
+  // compute avg over found
+  return {
+    generation: avg(found.map(r=>r.generation)),
+    approval: avg(found.map(r=>r.approval)),
+    qtyFillRate: avg(found.map(r=>r.qtyFillRate)),
+    specFillRate: avg(found.map(r=>r.specFillRate)),
+    samples: found.length
+  };
+}
+
+// render cards
+function renderDashboard(todayRow, prevRow, sameAvg){
+  dashboard.innerHTML = '';
+  const cards = [
+    { name: 'Generation', value: todayRow.generation, prev: prevRow?.generation ?? null, avg: sameAvg.generation },
+    { name: 'Approval', value: todayRow.approval, prev: prevRow?.approval ?? null, avg: sameAvg.approval },
+    { name: 'Qty Fill Rate', value: `${todayRow.qtyFillRate}%`, prev: prevRow?.qtyFillRate!=null ? `${prevRow.qtyFillRate}%` : null, avg: `${Number(sameAvg.qtyFillRate).toFixed(1)}%` },
+    { name: 'Spec Fill Rate', value: `${todayRow.specFillRate}%`, prev: prevRow?.specFillRate!=null ? `${prevRow.specFillRate}%` : null, avg: `${Number(sameAvg.specFillRate).toFixed(1)}%` }
+  ];
+
+  const tpl = document.getElementById('cardTpl').content;
+  for(const c of cards){
+    const clone = tpl.cloneNode(true);
+    clone.querySelector('h3').textContent = c.name;
+    clone.querySelector('p').textContent = c.value;
+    const meta = clone.querySelector('div');
+    meta.innerHTML = `
+      <div>Prev (X days): ${c.prev !== null ? c.prev : 'NA'}</div>
+      <div>Same-day avg: ${c.avg}</div>
+    `;
+    dashboard.appendChild(clone);
+  }
+}
+
+// apply filters -> orchestrator
+async function applyFilters(){
+  const tab = document.getElementById('sheetName').value.trim() || 'Sheet1';
+  await loadSheet(tab);
+
+  const selectedDate = document.getElementById('selectedDate').value;
+  if(!selectedDate){
+    statusEl.textContent = 'Select a date first.';
+    return;
+  }
+  const compareDays = Number(document.getElementById('compareDays').value) || 7;
+  const sameDayAvgDays = Number(document.getElementById('sameDayAvgDays').value) || 14;
+
+  const todayRow = findByDate(selectedDate);
+  if(!todayRow){
+    statusEl.textContent = 'No data for selected date.';
+    return;
+  }
+
+  // compute previous row by date offset: select that date if present, else try find nearest earlier available
+  const targetDate = dateOffset(selectedDate, compareDays);
+  // try to find exact target; else find nearest earlier available
+  let prevRow = findByDate(targetDate);
+  if(!prevRow){
+    // pick the latest row with date <= targetDate
+    const candidate = rawData.slice().reverse().find(r => r.date <= targetDate);
+    prevRow = candidate || null;
+  }
+
+  // same-day average across previous dates that have same weekday
+  const sameAvg = sameWeekdayAverage(selectedDate, sameDayAvgDays);
+
+  renderDashboard(todayRow, prevRow, sameAvg);
+  statusEl.textContent = `Showing ${selectedDate}. Prev date used: ${prevRow?prevRow.date:'NA'}. Samples for same-day avg: ${sameAvg.samples}`;
+}
+
+// hooks
+applyBtn.addEventListener('click', applyFilters);
+
+// quick default: set selectedDate to last available when the sheet loads (we load when user hits Apply)
+// optionally, you can auto-load first tab on open by calling loadSheet('Sheet1') here.
+</script>
+</body>
+</html>
